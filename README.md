@@ -6,10 +6,11 @@ Built with Phaser 3 + Vite + TypeScript. Deploys to Vercel as a static site.
 
 ## Play
 
-- **Left thumb**: drag anywhere on the left half to move (left/right, and up/down across the court)
-- **Right thumb**: tap to bump; hold to charge, release to jump and spike
-- **Serve**: hold to toss and charge, release to jump serve. A quick tap gives a float serve.
-- Desktop: arrows or WASD to move, Space or J for the action button, Esc to pause
+- **Movement is automatic**: Ren runs to the ball when it's his. Drag on the left half (the stick) to take over.
+- **BUMP**: tap as the ball reaches you. The button pulses when a dig is coming.
+- **SPIKE**: hold to charge (ring around the button), release to jump. The hit happens when your hand meets the ball.
+- **Serve**: hold SPIKE and release while the meter is in the white band for a perfect jump serve. BUMP gives a safe float serve.
+- Desktop: arrows or WASD to move, J to bump, Space or K to spike, Esc to pause
 
 Hit at the top of your jump with a full charge for an **ELITE** spike.
 
@@ -21,6 +22,14 @@ npm run dev        # open the printed URL on your phone (same Wi-Fi)
 npm run build      # production build in dist/
 npm run build:single  # one self-contained HTML file in dist-single/
 ```
+
+## Android app
+
+The same game is wrapped as an Android app with [Capacitor](https://capacitorjs.com/): landscape locked, fullscreen, screen kept awake, vibration on big hits.
+
+- Every push to `main` builds a debug APK on GitHub Actions (**Actions** tab, then **Android APK**, then the `overhead-debug-apk` artifact).
+- Download it on your phone, unzip, and open `app-debug.apk` (allow installs from your browser or files app when asked).
+- Local build (needs Node 24, JDK 21 and Android Studio): `npm run build && npx cap sync android && npx cap open android`.
 
 ## Deploy to Vercel
 

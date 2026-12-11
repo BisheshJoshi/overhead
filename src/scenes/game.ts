@@ -6,6 +6,7 @@ import { Fx } from '../fx';
 import { hasSprites, SpriteFigure } from '../sprites';
 import { sfx, unlockAudio } from '../sfx';
 import { say, sayOne } from '../voice';
+import { buzz, rumble } from '../haptics';
 
 type Team = 0 | 1;
 
@@ -50,6 +51,7 @@ interface Plan { claim: Player | null; next: Next; setTo: Player | null; reactAt
 type Phase = 'serve' | 'live' | 'dead' | 'over' | 'paused';
 
 const TARGET = 11;
+const SWEET = 0.84;   // serve meter sweet spot (top of the swing)
 
 export class GameScene extends Phaser.Scene {
   L!: Layout;
@@ -86,6 +88,12 @@ export class GameScene extends Phaser.Scene {
   // input
   moveId = -1; anchorX = 0; anchorY = 0; moveDx = 0; moveDy = 0;
   actId = -1; pressing = false; pressReal = 0; charging = false; charge = 0; bumpBuffer = 0; bumpUsed = false;
+  bumpId = -1;                    // pointer holding the BUMP button
+  serveCharging = false; serveT = 0; serveCharge = 0; servePerfect = false;
+  gCtl!: Phaser.GameObjects.Graphics;
+  ctl = { stickX: 0, stickY: 0, spikeX: 0, spikeY: 0, bumpX: 0, bumpY: 0 };
+  ctlText: Phaser.GameObjects.Text[] = [];
+  bumpFlash = 0; spikeFlash = 0;
   keys!: { [k: string]: Phaser.Input.Keyboard.Key };
   keyAct = false;
 
@@ -176,14 +184,18 @@ export class GameScene extends Phaser.Scene {
     this.pauseBtn = this.add.zone(W - 76, 12, 64, 64).setOrigin(0).setInteractive().setDepth(53);
     this.pauseBtn.on('pointerdown', (_p: any, _x: any, _y: any, e: any) => { e?.stopPropagation?.(); this.togglePause(); });
 
-    // thumb hints (first rallies only)
-    const hintText = (txt: string, sub: string) => {
-      const a = this.add.text(0, 0, txt, { fontFamily: 'Anton', fontSize: '24px', color: '#ffffff' }).setOrigin(0.5);
-      const b = this.add.text(0, 20, sub, { fontFamily: 'Barlow Condensed', fontStyle: '600', fontSize: '15px', color: '#ffffff' }).setOrigin(0.5, 0).setAlpha(0.75);
-      return [a, b];
-    };
-    this.hintL = this.add.container(W * 0.13, 200, hintText('DRAG', 'left thumb moves you around the court')).setDepth(51).setAlpha(0.42);
-    this.hintR = this.add.container(W * 0.87, 200, hintText('TAP  ·  HOLD', 'bump  ·  charge, release to spike')).setDepth(51).setAlpha(0.42);
+    // on-screen controls: stick bottom-left, BUMP + SPIKE bottom-right
+    this.ctl = { stickX: 118, stickY: H - 108, spikeX: W - 112, spikeY: H - 112, bumpX: W - 262, bumpY: H - 72 };
+    this.gCtl = this.add.graphics().setDepth(55);
+    const lbl = (x: number, y: number, t: string, size: number) => this.add.text(x, y, t, {
+      fontFamily: 'Anton', fontSize: `${size}px`, color: '#ffffff',
+    }).setOrigin(0.5).setDepth(56).setAlpha(0.8);
+    this.ctlText = [lbl(this.ctl.spikeX, this.ctl.spikeY, 'SPIKE', 26), lbl(this.ctl.bumpX, this.ctl.bumpY, 'BUMP', 21)];
+    const cap = (x: number, y: number, t: string) => this.add.text(x, y, t, {
+      fontFamily: 'Barlow Condensed', fontStyle: '600', fontSize: '15px', color: '#ffffff', stroke: '#07080d', strokeThickness: 4,
+    }).setOrigin(0.5).setDepth(56).setAlpha(0.7);
+    this.hintL = this.add.container(0, 0, [cap(this.ctl.stickX + 40, this.ctl.stickY - 90, 'Ren runs to the ball. Drag to take over')]).setDepth(56);
+    this.hintR = this.add.container(0, 0, [cap(this.ctl.spikeX - 70, this.ctl.spikeY - 104, 'Hold SPIKE to charge, release to jump')]).setDepth(56);
     this.serveHint = this.add.text(W / 2, 150, '', {
       fontFamily: 'Barlow Condensed', fontStyle: '800', fontSize: '22px', color: '#ffffff', stroke: '#07080d', strokeThickness: 5,
     }).setOrigin(0.5).setDepth(52).setLetterSpacing(3);
@@ -209,9 +221,14 @@ export class GameScene extends Phaser.Scene {
       if (p.x > W - 90 && p.y < 90) return;
       if (p.x < W * 0.5) {
         if (this.moveId === -1) { this.moveId = p.id; this.anchorX = p.x; this.anchorY = p.y; this.moveDx = 0; this.moveDy = 0; }
-      } else if (this.actId === -1) {
-        this.actId = p.id; this.actionDown();
+        return;
       }
+      // right half: whichever button is closer (generous, so a thumb never misses)
+      const c = this.ctl;
+      const dS = Math.hypot(p.x - c.spikeX, p.y - c.spikeY) / 1.25;
+      const dB = Math.hypot(p.x - c.bumpX, p.y - c.bumpY);
+      if (dB < dS) { if (this.bumpId === -1) { this.bumpId = p.id; this.bumpDown(); } }
+      else if (this.actId === -1) { this.actId = p.id; this.spikeDown(); }
     });
     this.input.on('pointermove', (p: Phaser.Input.Pointer) => {
       if (p.id !== this.moveId) return;
@@ -223,44 +240,79 @@ export class GameScene extends Phaser.Scene {
     });
     const up = (p: Phaser.Input.Pointer) => {
       if (p.id === this.moveId) { this.moveId = -1; this.moveDx = 0; this.moveDy = 0; }
-      if (p.id === this.actId) { this.actId = -1; this.actionUp(); }
+      if (p.id === this.actId) { this.actId = -1; this.spikeUp(); }
+      if (p.id === this.bumpId) { this.bumpId = -1; }
     };
     this.input.on('pointerup', up);
     this.input.on('pointerupoutside', up);
 
     const kb = this.input.keyboard!;
-    this.keys = kb.addKeys('LEFT,RIGHT,UP,DOWN,A,D,W,S,SPACE,J,ESC,P') as any;
+    this.keys = kb.addKeys('LEFT,RIGHT,UP,DOWN,A,D,W,S,SPACE,J,K,ESC,P') as any;
+    kb.on('keydown-J', () => { unlockAudio(); this.bumpDown(); });
     kb.on('keydown-SPACE', () => this.keyDown());
-    kb.on('keydown-J', () => this.keyDown());
+    kb.on('keydown-K', () => this.keyDown());
     kb.on('keyup-SPACE', () => this.keyUp());
-    kb.on('keyup-J', () => this.keyUp());
+    kb.on('keyup-K', () => this.keyUp());
     kb.on('keydown-ESC', () => this.togglePause());
     kb.on('keydown-P', () => this.togglePause());
   }
-  keyDown() { if (this.keyAct || this.phase === 'paused') return; this.keyAct = true; unlockAudio(); this.actionDown(); }
-  keyUp() { if (!this.keyAct) return; this.keyAct = false; this.actionUp(); }
+  keyDown() { if (this.keyAct || this.phase === 'paused') return; this.keyAct = true; unlockAudio(); this.spikeDown(); }
+  keyUp() { if (!this.keyAct) return; this.keyAct = false; this.spikeUp(); }
 
-  actionDown() {
-    this.pressing = true; this.pressReal = 0; this.bumpUsed = false; this.charging = false; this.charge = 0;
-    const h = this.human;
-    if (this.phase === 'serve' && this.server === h && this.ball.held === h && !this.serveTossed) {
-      this.tossServe(h);
+  humanServing() { return this.phase === 'serve' && this.server === this.human && this.ball.held === this.human; }
+
+  /** BUMP: a short buffered window, so pressing a touch early still counts. On serve: safe float serve. */
+  bumpDown() {
+    if (this.phase === 'paused' || this.phase === 'over') return;
+    this.bumpFlash = 0.15;
+    if (this.humanServing() && !this.serveTossed) {
+      this.serveCharging = false;
+      this.tossServe(this.human);
+      this.serveFloat = true;
       return;
     }
-    this.bumpBuffer = 0.24;
+    this.bumpBuffer = 0.26;
   }
 
-  actionUp() {
+  /** SPIKE: hold to charge. On serve the meter swings, release in the bright band for a perfect serve. */
+  spikeDown() {
+    if (this.phase === 'paused' || this.phase === 'over') return;
+    this.pressing = true; this.pressReal = 0;
+    if (this.humanServing() && !this.serveTossed) {
+      this.serveCharging = true; this.serveT = 0; this.serveCharge = 0;
+      sfx.charge();
+      return;
+    }
+    if (this.human.grounded && this.phase === 'live') { this.charging = true; this.charge = 0; sfx.charge(); }
+  }
+
+  spikeUp() {
     const h = this.human;
     if (!this.pressing) return;
     this.pressing = false;
+    if (this.serveCharging) {
+      this.serveCharging = false;
+      this.autoJumpServe(this.serveCharge, this.serveCharge >= SWEET);
+      return;
+    }
     if (this.charging) {
       this.charging = false;
-      if (h.grounded) this.jump(h, this.charge);
-    } else if (this.phase === 'serve' && this.serveTossed && this.server === h && h.grounded) {
-      this.serveFloat = true;   // quick tap = float serve
+      if (h.grounded) this.jump(h, Math.max(0.15, this.charge));
     }
     this.charge = 0;
+  }
+
+  /** Toss and time the jump for the player, so the serve is one press. */
+  autoJumpServe(power: number, perfect: boolean) {
+    const h = this.human;
+    this.servePerfect = perfect;
+    this.tossServe(h, true);
+    const v0 = 1080;
+    const tApex = v0 / G_PLAYER;
+    const tBall = Math.sqrt(2 * (this.ball.y - this.serveApexY) / G_BALL);
+    h.jumpAt = this.gt + Math.max(0, tBall - tApex) + (perfect ? 0 : (Math.random() - 0.5) * 0.12 * (1 - power));
+    h.aiPower = power;
+    h.jumpV0 = v0;
   }
 
   togglePause() {
@@ -292,7 +344,7 @@ export class GameScene extends Phaser.Scene {
     this.phase = 'serve';
     this.plans = [this.emptyPlan(), this.emptyPlan()];
     this.touches = [0, 0];
-    this.serveTossed = false; this.serveFloat = false; this.receivedClean = false;
+    this.serveTossed = false; this.serveFloat = false; this.receivedClean = false; this.serveCharging = false; this.servePerfect = false;
     const b = this.ball;
     b.scored = false; b.trail = []; b.lastTeam = null; b.lastHitter = null; b.hot = 0; b.vx = 0; b.vy = 0;
 
@@ -301,7 +353,7 @@ export class GameScene extends Phaser.Scene {
       this.server = this.human;
       this.human.x = courtL - 40; this.human.z = DEPTH * 0.55;
       this.mate.x = this.L.netX - 150;
-      this.serveHint.setText('HOLD TO TOSS  ·  RELEASE TO JUMP SERVE  ·  TAP FOR A FLOAT').setAlpha(this.rallyCount < 4 ? 0.9 : 0);
+      this.serveHint.setText('HOLD SPIKE, RELEASE IN THE WHITE BAND FOR A PERFECT SERVE  ·  BUMP FOR A SAFE SERVE').setAlpha(this.rallyCount < 4 ? 0.9 : 0);
     } else {
       const opp = this.players.filter(p => p.team === 1);
       this.server = opp[this.team1ServerIdx % 2];
@@ -320,18 +372,22 @@ export class GameScene extends Phaser.Scene {
 
   placeHeldBall() {
     const p = this.ball.held!;
-    this.ball.x = p.x + p.facing * 20 * p.def.height;
-    this.ball.y = p.y - 66 * p.def.height;
+    const crouch = p === this.human && this.serveCharging ? 1 - 0.08 * this.serveCharge : 1;
+    this.ball.x = p.x + p.facing * 24 * p.def.height;
+    this.ball.y = p.y - 60 * p.def.height * crouch;
     this.ball.z = p.z + 4;
   }
 
-  tossServe(p: Player) {
+  serveApexY = FLOOR - 352;
+  tossServe(p: Player, jump = false) {
     const b = this.ball;
     b.held = null;
     this.serveTossed = true;
-    b.vx = p.facing * 15;
+    // a jump serve tosses to where the hand will peak; a float toss stays low
+    this.serveApexY = jump ? FLOOR - 118 * p.def.height - 1080 * 1080 / (2 * G_PLAYER) + 8 : FLOOR - 250;
+    b.vx = p.facing * 12;
     b.vz = 0;
-    b.vy = -Math.sqrt(2 * G_BALL * (b.y - (FLOOR - 352)));
+    b.vy = -Math.sqrt(2 * G_BALL * (b.y - this.serveApexY));
     sfx.toss();
     this.serveHint.setAlpha(0);
   }
@@ -345,6 +401,7 @@ export class GameScene extends Phaser.Scene {
     this.score[winner]++;
     this.refreshScore(winner);
     sfx.whistle();
+    buzz(winner === 0 ? 'medium' : 'light');
     const W = this.L.W;
     if (this.rallyCount >= 3) this.tweens.add({ targets: [this.hintL, this.hintR], alpha: 0, duration: 600 });
 
@@ -519,6 +576,7 @@ export class GameScene extends Phaser.Scene {
     }
     p.actionPose = 'bump'; p.actionT = 0.28;
     sfx.bump();
+    if (p.human) buzz('light');
     this.fx.tap(this.bsx(), this.bsy(), p.def.color);
     this.fx.speed(this.bsx(), this.bsy(), inSpeed * KMH * 0.55 + 18, p.def.color, false);
     b.hot = 0.2;
@@ -588,7 +646,8 @@ export class GameScene extends Phaser.Scene {
     const { netX, courtL, courtR, netTop } = this.L;
     const dir = p.team === 0 ? 1 : -1;
 
-    const q = 1 - Phaser.Math.Clamp(Math.abs(p.vy) / (p.jumpV0 * 0.55), 0, 1); // 1 = at apex
+    let q = 1 - Phaser.Math.Clamp(Math.abs(p.vy) / (p.jumpV0 * 0.55), 0, 1); // 1 = at apex
+    if (serve && p.human) q = this.servePerfect ? 1 : Math.min(q, 0.55 + 0.3 * p.charge);
     const charge = p.human ? p.charge : p.aiPower;
     const power = 0.3 + 0.7 * charge;
     const perfect = q > 0.78;
@@ -640,6 +699,8 @@ export class GameScene extends Phaser.Scene {
     this.cameras.main.shake(elite ? 320 : 140 + power * 120, elite ? 0.02 : 0.004 + power * 0.009);
     this.fx.speed(this.bsx(), this.bsy(), kmh, p.def.color, true);
     sfx.spike(elite ? 1 : power);
+    if (p.team === 0) { if (elite) rumble(160); else buzz(power > 0.6 ? 'heavy' : 'medium'); }
+    else if (elite) buzz('medium');
 
     if (elite) {
       if (p.team === 0) this.stats.elites++;
@@ -689,22 +750,23 @@ export class GameScene extends Phaser.Scene {
 
   updateInput(real: number) {
     const h = this.human;
-    // keyboard movement
-    let kx = 0;
+    let kx = 0, kz = 0;
     if (this.keys.LEFT.isDown || this.keys.A.isDown) kx -= 1;
     if (this.keys.RIGHT.isDown || this.keys.D.isDown) kx += 1;
-    if (this.pressing) {
-      this.pressReal += real;
-      const canCharge = h.grounded && !this.bumpUsed && (this.phase === 'live' || (this.phase === 'serve' && this.serveTossed && this.server === h));
-      if (this.pressReal > 0.13 && canCharge) {
-        if (!this.charging) sfx.charge();
-        this.charging = true;
-        this.charge = Math.min(1, this.charge + real / 0.7);
-      }
-    }
-    let kz = 0;
     if (this.keys.UP.isDown || this.keys.W.isDown) kz -= 1;
     if (this.keys.DOWN.isDown || this.keys.S.isDown) kz += 1;
+    if (this.pressing) this.pressReal += real;
+    if (this.charging) {
+      if (!h.grounded || this.phase !== 'live') this.charging = false;
+      else this.charge = Math.min(1, this.charge + real / 0.65);
+    }
+    if (this.serveCharging) {
+      // the meter swings up and back down: catch it near the top
+      this.serveT += real;
+      const ph = (this.serveT / 1.1) % 2;
+      this.serveCharge = ph < 1 ? ph : 2 - ph;
+    }
+    this.bumpFlash = Math.max(0, this.bumpFlash - real);
     const stick = this.moveId !== -1 ? Phaser.Math.Clamp(this.moveDx / 60, -1, 1) : kx;
     const stickZ = this.moveId !== -1 ? Phaser.Math.Clamp(this.moveDy / 60, -1, 1) : kz;
     (h as any).stick = stick;
@@ -818,7 +880,7 @@ export class GameScene extends Phaser.Scene {
           sfx.set();
           this.fx.speed(this.bsx(), this.bsy(), this.ballSpeed() * KMH, s.def.color, false);
           this.beginLive();
-        } else if (!s.grounded && !s.hitThisJump && Math.hypot(b.x - hp.x, b.y - hp.y) < 58 && this.zNear(s)) {
+        } else if (!s.grounded && !s.hitThisJump && Math.hypot(b.x - hp.x, b.y - hp.y) < 70 && this.zNear(s, 1.3)) {
           this.spike(s, true);
           this.beginLive();
         } else if (b.y > FLOOR - 40) {
@@ -840,14 +902,14 @@ export class GameScene extends Phaser.Scene {
     if (this.bumpBuffer > 0) this.bumpBuffer -= dt;
     if (h.grounded && this.bumpBuffer > 0 && this.sideOf(b.x) === 0) {
       const bp = this.bumpPoint(h);
-      if (Math.hypot(b.x - bp.x, b.y - bp.y) < 74 && this.zNear(h, 1.15) && b.lastHitter !== h) {
+      if (Math.hypot(b.x - bp.x, b.y - bp.y) < 78 && this.zNear(h, 1.4) && b.lastHitter !== h) {
         this.bumpBuffer = 0; this.bumpUsed = true; this.charging = false; this.charge = 0;
         this.doBump(h);
       }
     }
     if (!h.grounded && !h.hitThisJump) {
       const hp = handPoint(h);
-      if (Math.hypot(b.x - hp.x, b.y - hp.y) < 56 && this.zNear(h, 1.15) && b.x < netX + 10) this.spike(h);
+      if (Math.hypot(b.x - hp.x, b.y - hp.y) < 60 && this.zNear(h, 1.4) && b.x < netX + 10) this.spike(h);
     }
     // AI
     for (const p of this.players) {
@@ -903,21 +965,63 @@ export class GameScene extends Phaser.Scene {
     if (to === 1 && plan.claim.def.voice === 'doma' && Math.random() < 0.25) say('doma_mine');
   }
 
+  /** Where Ren should stand right now if the player isn't steering. */
+  autoTarget(p: Player): { x: number; z: number } | null {
+    const b = this.ball, { netX } = this.L;
+    if (this.phase === 'serve') return this.server === p ? null : { x: netX - 330, z: DEPTH * 0.6 };
+    if (this.phase !== 'live') return null;
+    const plan = this.plans[0];
+    if (plan.claim === p) {
+      if (plan.next === 'attack') {
+        // stand under where the ball will meet a medium-charge jump
+        const v0 = 820 + 330 * 0.7, hitY = FLOOR - 118 * p.def.height - v0 * v0 / (2 * G_PLAYER);
+        const pr = this.predict(hitY);
+        return { x: Phaser.Math.Clamp(pr.x - 10 * p.def.height, this.L.courtL - 60, netX - 40), z: pr.z };
+      }
+      const pr = this.predict(FLOOR - 50 * p.def.height);
+      return { x: Math.min(pr.x - 16 * p.def.height, netX - 30), z: pr.z };
+    }
+    // ball elsewhere: ready position (attack lane if our team has it, defence otherwise)
+    const ours = this.sideOf(b.x) === 0 && b.lastTeam === 0;
+    return ours ? { x: netX - 260, z: DEPTH * 0.5 } : { x: netX - 330, z: DEPTH * 0.6 };
+  }
+
   humanMove(p: Player, dt: number) {
     const stick: number = (p as any).stick ?? 0;
+    const stickZ: number = (p as any).stickZ ?? 0;
+    const lock = this.phase === 'serve' && this.server === p;
+    const manual = Math.hypot(stick, stickZ) > 0.2;
+
+    // scheduled serve jump
+    if (p.jumpAt !== null && p.grounded && this.gt >= p.jumpAt) {
+      p.jumpAt = null;
+      p.vx = 0; p.vz = 0;
+      const v0 = p.jumpV0;
+      this.jump(p, p.aiPower);
+      p.vy = -v0; p.jumpV0 = v0;
+    }
+
     if (p.grounded) {
-      const slow = this.charging ? 0.35 : 1;
-      const lock = this.phase === 'serve' && this.server === p;
-      const target = lock ? 0 : stick * p.speed * slow;
-      p.vx += (target - p.vx) * Math.min(1, dt * 14);
+      const slow = this.charging ? 0.55 : 1;
+      let wantX = 0, wantZ = 0;
+      if (lock) { wantX = 0; wantZ = 0; }
+      else if (manual) { wantX = stick * p.speed; wantZ = stickZ * p.speed * 0.6; }
+      else {
+        const t = this.autoTarget(p);
+        if (t) {
+          const dx = t.x - p.x, dz = (t.z - p.z) * 1.6, d = Math.hypot(dx, dz);
+          const sp = Math.min(p.speed * 0.95, d * 9);
+          if (d > 2) { wantX = dx / d * sp; wantZ = dz / d * sp * 0.6; }
+        }
+      }
+      p.vx += (wantX * slow - p.vx) * Math.min(1, dt * 14);
+      p.vz += (wantZ * slow - p.vz) * Math.min(1, dt * 14);
       p.x += p.vx * dt;
-      if (Math.abs(p.vx) > 40 && !lock) p.facing = 1;
-      const stickZ: number = lock ? 0 : (p as any).stickZ ?? 0;
-      p.vz += (stickZ * p.speed * 0.55 * slow - p.vz) * Math.min(1, dt * 14);
       p.z = Phaser.Math.Clamp(p.z + p.vz * dt, -10, DEPTH + 10);
+      p.facing = 1;
       p.runPhase += Math.hypot(p.vx, p.vz) * dt * 0.06;
     } else {
-      p.vx += (stick * p.speed * 0.5 - p.vx) * Math.min(1, dt * 3);
+      if (manual) p.vx += (stick * p.speed * 0.5 - p.vx) * Math.min(1, dt * 3);
       p.z = Phaser.Math.Clamp(p.z + p.vz * dt, -10, DEPTH + 10);
     }
     p.charge = this.charging ? this.charge : (p.grounded ? 0 : p.charge);
@@ -1024,8 +1128,8 @@ export class GameScene extends Phaser.Scene {
 
     // charge ring under the human
     const h = this.human;
-    if (this.charging || (this.phase === 'serve' && this.server === h && this.pressing && this.serveTossed)) {
-      const c = this.charge;
+    if (this.charging || this.serveCharging) {
+      const c = this.serveCharging ? this.serveCharge : this.charge;
       const full = c >= 1;
       const rx = 42, ry = 13, cx = h.x + zx(h.z), cy = groundY(h.z) + 2;
       sh.lineStyle(3, 0xffffff, 0.25); sh.strokeEllipse(cx, cy, rx * 2, ry * 2);
@@ -1111,14 +1215,62 @@ export class GameScene extends Phaser.Scene {
     bg.fillStyle(0xffffff, 0.7); bg.fillCircle(bx - 4, by - 4, 3);
     if (b.hot > 0.6) { bg.fillStyle(b.color, 0.25); bg.fillCircle(bx, by, br + 8); }
 
-    // joystick indicator
+    // drop line: ball to its shadow, so depth is readable
     const u = this.gUi; u.clear();
-    if (this.moveId !== -1) {
-      const p = this.input.manager.pointers.find(pp => pp.id === this.moveId);
-      if (p) {
-        u.lineStyle(2, 0xffffff, 0.25); u.strokeCircle(this.anchorX, this.anchorY, 70);
-        u.fillStyle(0xffffff, 0.3); u.fillCircle(this.anchorX + this.moveDx, this.anchorY + this.moveDy, 22);
-      }
+    if (!b.held && (this.phase === 'live' || this.phase === 'serve')) {
+      const gx = b.x + zx(b.z), gy = groundY(b.z);
+      const top = this.bsy() + BALL_R + 4;
+      for (let y = top; y < gy - 6; y += 12) { u.lineStyle(2, 0xffffff, 0.28); u.lineBetween(gx, y, gx, Math.min(y + 6, gy - 6)); }
     }
+    // Ren's reach ring: lights up when the ball is lined up in depth
+    if (this.phase === 'live' && this.plans[0].claim === h && this.sideOf(b.x) === 0) {
+      const ok = this.zNear(h, 1.4);
+      const cx = h.x + zx(h.z), cy = groundY(h.z) + 2;
+      sh.lineStyle(3, ok ? 0xffffff : h.def.color, ok ? 0.9 : 0.5);
+      sh.strokeEllipse(cx, cy, 70, 20);
+    }
+    this.drawControls();
+  }
+
+  drawControls() {
+    const g = this.gCtl; g.clear();
+    const c = this.ctl, h = this.human, b = this.ball;
+    // stick: resting base when idle, floating base under the thumb when held
+    const held = this.moveId !== -1;
+    const bx = held ? this.anchorX : c.stickX, by = held ? this.anchorY : c.stickY;
+    g.fillStyle(0x07080d, held ? 0.28 : 0.14); g.fillCircle(bx, by, 64);
+    g.lineStyle(2, 0xffffff, held ? 0.5 : 0.22); g.strokeCircle(bx, by, 64);
+    g.fillStyle(0xffffff, held ? 0.5 : 0.25); g.fillCircle(bx + (held ? this.moveDx : 0), by + (held ? this.moveDy : 0), 24);
+
+    // BUMP: pulses when a dig is coming to Ren
+    let bumpCue = 0;
+    if (this.phase === 'live' && this.plans[0].claim === h && this.plans[0].next !== 'attack' && this.sideOf(b.x) === 0) {
+      const pr = this.predict(FLOOR - 50 * h.def.height, 1.2);
+      if (pr.t < 0.45) bumpCue = 1 - pr.t / 0.45;
+    }
+    const bumpHeld = this.bumpId !== -1 || this.bumpFlash > 0;
+    g.fillStyle(bumpHeld ? 0xffffff : 0x07080d, bumpHeld ? 0.4 : 0.2); g.fillCircle(c.bumpX, c.bumpY, 48);
+    g.lineStyle(3, 0xa98bff, 0.45 + bumpCue * 0.55); g.strokeCircle(c.bumpX, c.bumpY, 48);
+    if (bumpCue > 0) { g.lineStyle(4, 0xffffff, bumpCue * 0.8); g.strokeCircle(c.bumpX, c.bumpY, 48 + (1 - bumpCue) * 16); }
+
+    // SPIKE: charge ring around the button; serve meter with its sweet band
+    const spikeHeld = this.actId !== -1 || this.keyAct;
+    const R = 66;
+    g.fillStyle(spikeHeld ? 0x36e2ff : 0x07080d, spikeHeld ? 0.3 : 0.2); g.fillCircle(c.spikeX, c.spikeY, R);
+    g.lineStyle(3, 0x36e2ff, 0.5); g.strokeCircle(c.spikeX, c.spikeY, R);
+    const arc = (from: number, to: number, w: number, col: number, a: number) => {
+      g.lineStyle(w, col, a); g.beginPath();
+      g.arc(c.spikeX, c.spikeY, R + 10, -Math.PI / 2 + from * Math.PI * 2, -Math.PI / 2 + to * Math.PI * 2, false);
+      g.strokePath();
+    };
+    if (this.humanServing() || this.serveCharging) {
+      arc(0, 1, 8, 0xffffff, 0.12);
+      arc(SWEET, 1, 8, 0xffffff, 0.75);                       // sweet band
+      if (this.serveCharging) arc(0, Math.max(0.01, this.serveCharge), 8, this.serveCharge >= SWEET ? 0xffffff : 0x36e2ff, 1);
+    } else if (this.charging) {
+      arc(0, Math.max(0.01, this.charge), 8, this.charge >= 1 ? 0xffffff : 0x36e2ff, 1);
+    }
+    this.ctlText[0].setScale(spikeHeld ? 0.94 : 1);
+    this.ctlText[1].setScale(bumpHeld ? 0.92 : 1 + bumpCue * 0.08);
   }
 }
