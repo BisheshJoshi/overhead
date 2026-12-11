@@ -7,6 +7,18 @@ const urls: Record<string, string> = {};
 for (const [path, url] of Object.entries(files)) urls[path.split('/').pop()!.replace('.mp3', '')] = url;
 
 const buffers: Record<string, AudioBuffer> = {};
+
+// Inlined builds carry clips as data: URLs; decode those directly (some hosts block fetch).
+function bytes(url: string): Promise<ArrayBuffer> {
+  if (url.startsWith('data:')) {
+    const b64 = url.slice(url.indexOf(',') + 1);
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return Promise.resolve(out.buffer);
+  }
+  return fetch(url).then(r => r.arrayBuffer());
+}
 let loading = false;
 let current: AudioBufferSourceNode | null = null;
 let lastAt = 0;
@@ -16,7 +28,7 @@ export function loadVoices() {
   if (!ctx || loading) return;
   loading = true;
   for (const [k, url] of Object.entries(urls)) {
-    fetch(url).then(r => r.arrayBuffer()).then(b => ctx.decodeAudioData(b)).then(buf => { buffers[k] = buf; }).catch(() => {});
+    bytes(url).then(b => ctx.decodeAudioData(b)).then(buf => { buffers[k] = buf; }).catch(() => {});
   }
 }
 
