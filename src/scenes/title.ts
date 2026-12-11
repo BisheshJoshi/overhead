@@ -11,8 +11,15 @@ function loadCourt(): CourtId {
   return 'arena';
 }
 
+export type Diff = 'easy' | 'normal';
+function loadDiff(): Diff {
+  try { const d = localStorage.getItem('overhead.diff'); if (d === 'easy' || d === 'normal') return d; } catch { /* private mode */ }
+  return 'easy';
+}
+
 export class TitleScene extends Phaser.Scene {
   court: CourtId = 'arena';
+  diff: Diff = 'easy';
   bg?: Phaser.GameObjects.RenderTexture;
   net?: Phaser.GameObjects.RenderTexture;
   tabs: Phaser.GameObjects.Text[] = [];
@@ -23,6 +30,7 @@ export class TitleScene extends Phaser.Scene {
   create() {
     const W = this.scale.width;
     this.court = loadCourt();
+    this.diff = loadDiff();
     this.drawBg();
     // create the audio context early (suspended until first tap) so voice clips decode in advance
     unlockAudio(); loadVoices();
@@ -105,8 +113,27 @@ export class TitleScene extends Phaser.Scene {
     this.input.keyboard?.on('keydown-ENTER', () => this.start());
     this.input.keyboard?.on('keydown-SPACE', () => this.start());
 
-    this.add.text(px + 4, py + 92, 'LEFT THUMB  drag to move     RIGHT THUMB  tap to bump · hold, release to spike',
-      { fontFamily: 'Barlow Condensed', fontStyle: '600', fontSize: '17px', color: '#8c95ad' }).setDepth(5);
+    // difficulty: two words, the chosen one lit, with a one-line explanation
+    const dx = px + 330;
+    this.add.text(dx, py - 2, 'MODE', { fontFamily: 'Barlow Condensed', fontStyle: '800', fontSize: '16px', color: '#5d6680' }).setDepth(5).setLetterSpacing(4);
+    const diffTabs = (['easy', 'normal'] as Diff[]).map((d, i) => this.add.text(dx + i * 118, py + 18, d.toUpperCase(), {
+      fontFamily: 'Anton', fontSize: '34px', color: '#f4f6fb',
+    }).setDepth(5).setPadding(2, 4, 10, 6).setInteractive({ useHandCursor: true }));
+    const diffNote = this.add.text(dx, py + 66, '', { fontFamily: 'Barlow Condensed', fontStyle: '600', fontSize: '16px', color: '#8c95ad' }).setDepth(5);
+    const showDiff = () => {
+      diffTabs.forEach((t, i) => t.setAlpha((i === 0) === (this.diff === 'easy') ? 1 : 0.35));
+      diffNote.setText(this.diff === 'easy' ? 'Ren runs to the ball, slow-mo on spikes' : 'You move Ren yourself, no slow-mo');
+    };
+    diffTabs.forEach((t, i) => t.on('pointerdown', () => {
+      unlockAudio(); sfx.ui();
+      this.diff = i === 0 ? 'easy' : 'normal';
+      try { localStorage.setItem('overhead.diff', this.diff); } catch { /* ignore */ }
+      showDiff();
+    }));
+    showDiff();
+
+    this.add.text(px + 4, py + 92, 'STICK moves Ren  ·  BUMP receives\nHold SPIKE, slide to aim, release to jump',
+      { fontFamily: 'Barlow Condensed', fontStyle: '600', fontSize: '17px', color: '#8c95ad', wordWrap: { width: 300 }, lineSpacing: 2 }).setDepth(5);
 
     // sound toggle, top right
     const snd = this.add.text(W - 28, 24, '', { fontFamily: 'Barlow Condensed', fontStyle: '800', fontSize: '18px', color: '#f4f6fb' })
@@ -154,6 +181,6 @@ export class TitleScene extends Phaser.Scene {
     } catch { /* not supported */ }
     setTimeout(() => say('ann_title', { force: true }), 350);
     this.cameras.main.fadeOut(220, 7, 8, 13);
-    this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start('game', { court: this.court }));
+    this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start('game', { court: this.court, diff: this.diff }));
   }
 }

@@ -94,6 +94,13 @@ export class GameScene extends Phaser.Scene {
   ctl = { stickX: 0, stickY: 0, spikeX: 0, spikeY: 0, bumpX: 0, bumpY: 0 };
   ctlText: Phaser.GameObjects.Text[] = [];
   bumpFlash = 0; spikeFlash = 0;
+  // aiming: slide the thumb while holding SPIKE
+  pressX = 0; pressY = 0; aimDx = 0; aimDy = 0; aimOn = false;
+  lockedAim: { x: number; z: number } | null = null;
+  // timing
+  bumpPressAt = -9;
+  spikeNow = 0;
+  lungeT = 0; lungeVx = 0; lungeVz = 0;
   keys!: { [k: string]: Phaser.Input.Keyboard.Key };
   keyAct = false;
 
@@ -116,8 +123,10 @@ export class GameScene extends Phaser.Scene {
 
   emptyPlan(): Plan { return { claim: null, next: 'pass', setTo: null, reactAt: 0 }; }
 
-  init(data: { court?: CourtId }) {
+  diff: 'easy' | 'normal' = 'easy';
+  init(data: { court?: CourtId; diff?: 'easy' | 'normal' }) {
     this.court = data.court ?? 'arena';
+    this.diff = data.diff ?? 'easy';
     this.look = LOOKS[this.court];
     this.gt = 0; this.worldScale = 1; this.hitStop = 0; this.cutInActive = false;
     this.score = [0, 0]; this.servingTeam = 0; this.team1ServerIdx = 0;
@@ -185,17 +194,17 @@ export class GameScene extends Phaser.Scene {
     this.pauseBtn.on('pointerdown', (_p: any, _x: any, _y: any, e: any) => { e?.stopPropagation?.(); this.togglePause(); });
 
     // on-screen controls: stick bottom-left, BUMP + SPIKE bottom-right
-    this.ctl = { stickX: 118, stickY: H - 108, spikeX: W - 112, spikeY: H - 112, bumpX: W - 262, bumpY: H - 72 };
+    this.ctl = { stickX: 124, stickY: H - 116, spikeX: W - 124, spikeY: H - 120, bumpX: W - 300, bumpY: H - 82 };
     this.gCtl = this.add.graphics().setDepth(55);
     const lbl = (x: number, y: number, t: string, size: number) => this.add.text(x, y, t, {
       fontFamily: 'Anton', fontSize: `${size}px`, color: '#ffffff',
     }).setOrigin(0.5).setDepth(56).setAlpha(0.8);
-    this.ctlText = [lbl(this.ctl.spikeX, this.ctl.spikeY, 'SPIKE', 26), lbl(this.ctl.bumpX, this.ctl.bumpY, 'BUMP', 21)];
+    this.ctlText = [lbl(this.ctl.spikeX, this.ctl.spikeY, 'SPIKE', 30), lbl(this.ctl.bumpX, this.ctl.bumpY, 'BUMP', 24)];
     const cap = (x: number, y: number, t: string) => this.add.text(x, y, t, {
       fontFamily: 'Barlow Condensed', fontStyle: '600', fontSize: '15px', color: '#ffffff', stroke: '#07080d', strokeThickness: 4,
     }).setOrigin(0.5).setDepth(56).setAlpha(0.7);
-    this.hintL = this.add.container(0, 0, [cap(this.ctl.stickX + 40, this.ctl.stickY - 90, 'Ren runs to the ball. Drag to take over')]).setDepth(56);
-    this.hintR = this.add.container(0, 0, [cap(this.ctl.spikeX - 70, this.ctl.spikeY - 104, 'Hold SPIKE to charge, release to jump')]).setDepth(56);
+    this.hintL = this.add.container(0, 0, [cap(this.ctl.stickX + 40, this.ctl.stickY - 98, this.diff === 'easy' ? 'Ren runs to the ball. Drag to take over' : 'Drag to move Ren. BUMP lunges for close balls')]).setDepth(56);
+    this.hintR = this.add.container(0, 0, [cap(this.ctl.spikeX - 90, this.ctl.spikeY - 116, 'Press when the ring around the ball closes. Slide on SPIKE to aim')]).setDepth(56);
     this.serveHint = this.add.text(W / 2, 150, '', {
       fontFamily: 'Barlow Condensed', fontStyle: '800', fontSize: '22px', color: '#ffffff', stroke: '#07080d', strokeThickness: 5,
     }).setOrigin(0.5).setDepth(52).setLetterSpacing(3);
@@ -228,9 +237,14 @@ export class GameScene extends Phaser.Scene {
       const dS = Math.hypot(p.x - c.spikeX, p.y - c.spikeY) / 1.25;
       const dB = Math.hypot(p.x - c.bumpX, p.y - c.bumpY);
       if (dB < dS) { if (this.bumpId === -1) { this.bumpId = p.id; this.bumpDown(); } }
-      else if (this.actId === -1) { this.actId = p.id; this.spikeDown(); }
+      else if (this.actId === -1) { this.actId = p.id; this.pressX = p.x; this.pressY = p.y; this.aimDx = 0; this.aimDy = 0; this.aimOn = false; this.spikeDown(); }
     });
     this.input.on('pointermove', (p: Phaser.Input.Pointer) => {
+      if (p.id === this.actId) {
+        this.aimDx = p.x - this.pressX; this.aimDy = p.y - this.pressY;
+        if (Math.hypot(this.aimDx, this.aimDy) > 16) this.aimOn = true;
+        return;
+      }
       if (p.id !== this.moveId) return;
       // floating stick: the anchor follows the thumb once it passes the rim
       let dx = p.x - this.anchorX, dy = p.y - this.anchorY;
@@ -271,7 +285,24 @@ export class GameScene extends Phaser.Scene {
       this.serveFloat = true;
       return;
     }
-    this.bumpBuffer = 0.26;
+    this.bumpBuffer = 0.3;
+    this.bumpPressAt = this.gt;
+    buzz('light');
+    this.tryLunge();
+  }
+
+  /** If the ball is about to arrive just out of reach, Ren lunges or dives for it. */
+  tryLunge() {
+    const h = this.human, b = this.ball;
+    if (!h.grounded || this.phase !== 'live' || this.sideOf(b.x) !== 0 && b.vx > 0) return;
+    const pr = this.predict(FLOOR - 50 * h.def.height, 0.6);
+    if (pr.t > 0.45) return;
+    const tx = pr.x - 16 * h.def.height, dx = tx - h.x, dz = pr.z - h.z;
+    if (Math.abs(dx) < 18 && Math.abs(dz) < 10) return;
+    if (Math.abs(dx) > 150 || Math.abs(dz) > 60) return;
+    const t = Math.max(0.12, Math.min(0.22, pr.t));
+    this.lungeT = t; this.lungeVx = dx / t; this.lungeVz = dz / t;
+    if (Math.hypot(dx, dz * 2) > 60) { h.actionPose = 'dive'; h.actionT = t + 0.2; }
   }
 
   /** SPIKE: hold to charge. On serve the meter swings, release in the bright band for a perfect serve. */
@@ -286,10 +317,21 @@ export class GameScene extends Phaser.Scene {
     if (this.human.grounded && this.phase === 'live') { this.charging = true; this.charge = 0; sfx.charge(); }
   }
 
+  /** Where a slide on SPIKE points: left/right = short/deep, up/down = far/near side. */
+  aimTarget(): { x: number; z: number } | null {
+    if (!this.aimOn) return null;
+    const { netX, courtR } = this.L;
+    const kx = Phaser.Math.Clamp(this.aimDx / 90, -1, 1), kz = Phaser.Math.Clamp(this.aimDy / 70, -1, 1);
+    const mid = (netX + 70 + courtR - 40) / 2, half = (courtR - 40 - (netX + 70)) / 2;
+    return { x: mid + kx * half, z: DEPTH / 2 + kz * (DEPTH / 2 - 10) };
+  }
+
   spikeUp() {
     const h = this.human;
     if (!this.pressing) return;
     this.pressing = false;
+    this.lockedAim = this.aimTarget();
+    this.aimOn = false;
     if (this.serveCharging) {
       this.serveCharging = false;
       this.autoJumpServe(this.serveCharge, this.serveCharge >= SWEET);
@@ -344,7 +386,7 @@ export class GameScene extends Phaser.Scene {
     this.phase = 'serve';
     this.plans = [this.emptyPlan(), this.emptyPlan()];
     this.touches = [0, 0];
-    this.serveTossed = false; this.serveFloat = false; this.receivedClean = false; this.serveCharging = false; this.servePerfect = false;
+    this.serveTossed = false; this.serveFloat = false; this.receivedClean = false; this.serveCharging = false; this.servePerfect = false; this.lockedAim = null;
     const b = this.ball;
     b.scored = false; b.trail = []; b.lastTeam = null; b.lastHitter = null; b.hot = 0; b.vx = 0; b.vy = 0;
 
@@ -475,7 +517,7 @@ export class GameScene extends Phaser.Scene {
         b.on('pointerup', fn);
         return b;
       };
-      const again = mkBtn(76, 'REMATCH', () => this.scene.restart({ court: this.court }), true);
+      const again = mkBtn(76, 'REMATCH', () => this.scene.restart({ court: this.court, diff: this.diff }), true);
       mkBtn(again.x + again.width + 18, 'COURTS', () => this.scene.start('title'), false);
       for (const o of [dim, head, sc, st]) { o.setAlpha(0); this.tweens.add({ targets: o, alpha: 1, duration: 300 }); }
     });
@@ -548,7 +590,8 @@ export class GameScene extends Phaser.Scene {
     // defensive success on hard-driven balls (AI only; the human's timing is the test)
     if (!p.human && inSpeed > 1100 && b.lastTeam !== p.team) {
       const elite = b.hot > 0.95;
-      const chance = elite ? 0.22 : Phaser.Math.Clamp(1.05 - (inSpeed - 1100) / 900, 0.3, 0.95);
+      let chance = elite ? 0.22 : Phaser.Math.Clamp(1.05 - (inSpeed - 1100) / 900, 0.3, 0.95);
+      if (this.diff === 'easy' && b.lastTeam === 0) chance *= 0.8;
       if (Math.random() > chance) { this.shank(p); return; }
     }
     if (!this.touch(p)) return;
@@ -556,7 +599,13 @@ export class GameScene extends Phaser.Scene {
     const dir = p.team === 0 ? 1 : -1;
     const plan = this.plans[p.team];
     const t = this.touches[p.team];
-    const err = (inSpeed > 1100 ? 70 : 24) * (Math.random() * 2 - 1);
+    let err = (inSpeed > 1100 ? 70 : 24) * (Math.random() * 2 - 1);
+    if (p.human) {
+      const early = this.gt - this.bumpPressAt;           // how long before contact the press came
+      const k = early < 0.1 ? 0.25 : early < 0.2 ? 0.7 : 1.4;
+      err *= k;
+      this.judge(early < 0.1 ? 'PERFECT' : early < 0.2 ? 'GOOD' : 'EARLY', early < 0.1 ? 0xffffff : early < 0.2 ? p.def.color : 0xffb04a);
+    }
     const mate = this.players.find(o => o.team === p.team && o !== p)!;
 
     if (t >= 3 || (p.human && t === 2)) {
@@ -664,8 +713,10 @@ export class GameScene extends Phaser.Scene {
       const d = Math.min(...defenders.map(o => Math.hypot(o.x - x, (o.z - z) * 2.4))) + Math.random() * 60;
       if (d > bestD) { bestD = d; best = x; bestZ = z; }
     }
+    if (p.human && this.lockedAim) { best = this.lockedAim.x; bestZ = this.lockedAim.z; }
     let tx = best + (1 - q) * (Math.random() * 2 - 1) * 110 * (p.human ? 1 : 0.7);
-    const tz = bestZ + (1 - q) * (Math.random() * 2 - 1) * 40;
+    const tz = Phaser.Math.Clamp(bestZ + (1 - q) * (Math.random() * 2 - 1) * 40, -4, DEPTH + 4);
+    if (p.human) { this.judgeSpike(p, q); this.lockedAim = null; }
     // keep it over the net: push deeper if the line would clip the tape
     for (let k = 0; k < 30; k++) {
       const ty = FLOOR;
@@ -734,7 +785,11 @@ export class GameScene extends Phaser.Scene {
     if (this.phase === 'paused') { this.draw(); return; }
 
     // time control: cut-ins slow the world, hit-stop freezes it
-    const targetScale = this.cutInActive ? 0.06 : 1;
+    let targetScale = this.cutInActive ? 0.06 : 1;
+    if (!this.cutInActive && this.diff === 'easy' && this.phase === 'live') {
+      const h = this.human, hp = handPoint(h), b = this.ball;
+      if (!h.grounded && !h.hitThisJump && Math.hypot(b.x - hp.x, b.y - hp.y) < 150 && this.zNear(h, 2)) targetScale = 0.4;
+    }
     this.worldScale += (targetScale - this.worldScale) * Math.min(1, real * (this.cutInActive ? 30 : 9));
     let dt = real * this.worldScale;
     if (this.hitStop > 0) { this.hitStop -= real; dt = 0; }
@@ -902,14 +957,15 @@ export class GameScene extends Phaser.Scene {
     if (this.bumpBuffer > 0) this.bumpBuffer -= dt;
     if (h.grounded && this.bumpBuffer > 0 && this.sideOf(b.x) === 0) {
       const bp = this.bumpPoint(h);
-      if (Math.hypot(b.x - bp.x, b.y - bp.y) < 78 && this.zNear(h, 1.4) && b.lastHitter !== h) {
+      const ez = this.diff === 'easy';
+      if (Math.hypot(b.x - bp.x, b.y - bp.y) < (ez ? 92 : 78) && this.zNear(h, ez ? 1.8 : 1.4) && b.lastHitter !== h) {
         this.bumpBuffer = 0; this.bumpUsed = true; this.charging = false; this.charge = 0;
         this.doBump(h);
       }
     }
     if (!h.grounded && !h.hitThisJump) {
       const hp = handPoint(h);
-      if (Math.hypot(b.x - hp.x, b.y - hp.y) < 60 && this.zNear(h, 1.4) && b.x < netX + 10) this.spike(h);
+      if (Math.hypot(b.x - hp.x, b.y - hp.y) < (this.diff === 'easy' ? 74 : 60) && this.zNear(h, this.diff === 'easy' ? 1.8 : 1.4) && b.x < netX + 10) this.spike(h);
     }
     // AI
     for (const p of this.players) {
@@ -941,6 +997,17 @@ export class GameScene extends Phaser.Scene {
 
   bsx() { return this.ball.x + zx(this.ball.z); }
   bsy() { return this.ball.y + zOffset(this.ball.z); }
+
+  judge(text: string, color: number) {
+    const h = this.human;
+    this.fx.judge(h.x + zx(h.z) - 30, h.y + zOffset(h.z) - 185 * h.def.height, text, color);
+  }
+
+  judgeSpike(p: Player, q: number) {
+    if (q > 0.78) this.judge('PERFECT', 0xffffff);
+    else if (q > 0.45) this.judge('GOOD', p.def.color);
+    else this.judge(p.vy < 0 ? 'EARLY' : 'LATE', 0xffb04a);
+  }
 
   zNear(p: Player, k = 1) { return Math.abs(this.ball.z - p.z) < ZTOL * k; }
 
@@ -991,6 +1058,7 @@ export class GameScene extends Phaser.Scene {
     const stickZ: number = (p as any).stickZ ?? 0;
     const lock = this.phase === 'serve' && this.server === p;
     const manual = Math.hypot(stick, stickZ) > 0.2;
+    const auto = this.diff === 'easy' && !manual;
 
     // scheduled serve jump
     if (p.jumpAt !== null && p.grounded && this.gt >= p.jumpAt) {
@@ -1005,8 +1073,15 @@ export class GameScene extends Phaser.Scene {
       const slow = this.charging ? 0.55 : 1;
       let wantX = 0, wantZ = 0;
       if (lock) { wantX = 0; wantZ = 0; }
+      else if (this.lungeT > 0) {
+        // committed lunge: ignore the stick for a moment
+        this.lungeT -= dt;
+        p.vx = this.lungeVx; p.vz = this.lungeVz;
+        p.x += p.vx * dt; p.z = Phaser.Math.Clamp(p.z + p.vz * dt, -10, DEPTH + 10);
+        return;
+      }
       else if (manual) { wantX = stick * p.speed; wantZ = stickZ * p.speed * 0.6; }
-      else {
+      else if (auto) {
         const t = this.autoTarget(p);
         if (t) {
           const dx = t.x - p.x, dz = (t.z - p.z) * 1.6, d = Math.hypot(dx, dz);
@@ -1229,6 +1304,39 @@ export class GameScene extends Phaser.Scene {
       sh.lineStyle(3, ok ? 0xffffff : h.def.color, ok ? 0.9 : 0.5);
       sh.strokeEllipse(cx, cy, 70, 20);
     }
+    // timing rings: a ring around the ball that closes at the moment to press
+    this.spikeNow = 0;
+    const plan0 = this.plans[0];
+    if (this.phase === 'live' && plan0.claim === h && !b.held) {
+      const bx = this.bsx(), by = this.bsy();
+      if (plan0.next !== 'attack') {
+        const pr = this.predict(FLOOR - 50 * h.def.height, 1.2);
+        if (pr.t < 0.9 && pr.t > 0) {
+          const now = pr.t < 0.1;
+          u.lineStyle(now ? 5 : 3, now ? 0xa98bff : 0xffffff, now ? 1 : 0.75);
+          u.strokeCircle(bx, by, BALL_R + 6 + pr.t * 120);
+        }
+      } else if (h.grounded) {
+        const c = this.charging ? Math.max(0.15, this.charge) : 0.7;
+        const v0 = 820 + 330 * c;
+        const hitY = FLOOR - 118 * h.def.height - v0 * v0 / (2 * G_PLAYER);
+        const pr = this.predict(hitY, 2);
+        const lead = pr.t - v0 / G_PLAYER;                  // seconds until the ideal release
+        if (lead > -0.08 && lead < 1.1) {
+          const now = Math.abs(lead) < 0.07;
+          if (now) this.spikeNow = 1;
+          u.lineStyle(now ? 6 : 3, now ? 0xffffff : 0x36e2ff, now ? 1 : 0.8);
+          u.strokeCircle(bx, by, BALL_R + 6 + Math.max(0, lead) * 150);
+        }
+      }
+    }
+    // aim crosshair on the far court
+    const aim = (this.actId !== -1 || this.keyAct) && this.aimOn ? this.aimTarget() : (!h.grounded || this.serveTossed) ? this.lockedAim : null;
+    if (aim) {
+      const ax = aim.x + zx(aim.z), ay = groundY(aim.z);
+      u.lineStyle(3, 0x36e2ff, 0.9); u.strokeEllipse(ax, ay, 56, 16);
+      u.lineStyle(2, 0xffffff, 0.9); u.lineBetween(ax - 34, ay, ax + 34, ay); u.lineBetween(ax, ay - 12, ax, ay + 12);
+    }
     this.drawControls();
   }
 
@@ -1249,15 +1357,23 @@ export class GameScene extends Phaser.Scene {
       if (pr.t < 0.45) bumpCue = 1 - pr.t / 0.45;
     }
     const bumpHeld = this.bumpId !== -1 || this.bumpFlash > 0;
-    g.fillStyle(bumpHeld ? 0xffffff : 0x07080d, bumpHeld ? 0.4 : 0.2); g.fillCircle(c.bumpX, c.bumpY, 48);
-    g.lineStyle(3, 0xa98bff, 0.45 + bumpCue * 0.55); g.strokeCircle(c.bumpX, c.bumpY, 48);
-    if (bumpCue > 0) { g.lineStyle(4, 0xffffff, bumpCue * 0.8); g.strokeCircle(c.bumpX, c.bumpY, 48 + (1 - bumpCue) * 16); }
+    const BR = bumpHeld ? 56 : 60;
+    g.fillStyle(bumpHeld ? 0xa98bff : 0x07080d, bumpHeld ? 0.45 : 0.22); g.fillCircle(c.bumpX, c.bumpY, BR);
+    g.lineStyle(3, 0xa98bff, 0.5 + bumpCue * 0.5); g.strokeCircle(c.bumpX, c.bumpY, BR);
+    if (bumpCue > 0) { g.lineStyle(4, 0xffffff, bumpCue * 0.85); g.strokeCircle(c.bumpX, c.bumpY, BR + (1 - bumpCue) * 18); }
 
     // SPIKE: charge ring around the button; serve meter with its sweet band
     const spikeHeld = this.actId !== -1 || this.keyAct;
-    const R = 66;
-    g.fillStyle(spikeHeld ? 0x36e2ff : 0x07080d, spikeHeld ? 0.3 : 0.2); g.fillCircle(c.spikeX, c.spikeY, R);
-    g.lineStyle(3, 0x36e2ff, 0.5); g.strokeCircle(c.spikeX, c.spikeY, R);
+    const R = spikeHeld ? 74 : 80;
+    g.fillStyle(spikeHeld ? 0x36e2ff : 0x07080d, spikeHeld ? 0.32 : 0.22); g.fillCircle(c.spikeX, c.spikeY, R);
+    g.lineStyle(3, 0x36e2ff, 0.55); g.strokeCircle(c.spikeX, c.spikeY, R);
+    // aim pad: while held, a small dot shows where the thumb has slid
+    if (spikeHeld && this.actId !== -1) {
+      const ax = Phaser.Math.Clamp(this.aimDx, -90, 90) * 0.5, ay = Phaser.Math.Clamp(this.aimDy, -70, 70) * 0.5;
+      g.fillStyle(0xffffff, this.aimOn ? 0.85 : 0.35); g.fillCircle(c.spikeX + ax, c.spikeY + ay, 9);
+    }
+    // "release now" flash on the button when the spike timing is right
+    if (this.spikeNow > 0) { g.lineStyle(6, 0xffffff, this.spikeNow); g.strokeCircle(c.spikeX, c.spikeY, R + 22); }
     const arc = (from: number, to: number, w: number, col: number, a: number) => {
       g.lineStyle(w, col, a); g.beginPath();
       g.arc(c.spikeX, c.spikeY, R + 10, -Math.PI / 2 + from * Math.PI * 2, -Math.PI / 2 + to * Math.PI * 2, false);

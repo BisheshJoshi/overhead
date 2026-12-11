@@ -93,6 +93,17 @@ export class Fx {
     s.tweens.add({ targets: c, y: cy - 36, alpha: 0, duration: 380, delay: big ? 650 : 380, ease: 'Quad.In', onComplete: () => c.destroy() });
   }
 
+  /** PERFECT / GOOD / EARLY / LATE above the player. */
+  judge(x: number, y: number, text: string, color: number) {
+    const s = this.s;
+    const t = s.add.text(Phaser.Math.Clamp(x, 70, this.W - 70), Math.max(60, y), text, {
+      fontFamily: 'Anton', fontSize: text === 'PERFECT' ? '38px' : '30px', color: hex(color),
+      stroke: '#07080d', strokeThickness: 6,
+    }).setOrigin(0.5).setDepth(42).setAngle(-4).setScale(1.5).setAlpha(0);
+    s.tweens.add({ targets: t, scale: 1, alpha: 1, duration: 110, ease: 'Back.Out' });
+    s.tweens.add({ targets: t, y: t.y - 26, alpha: 0, duration: 320, delay: 520, ease: 'Quad.In', onComplete: () => t.destroy() });
+  }
+
   /** Banner across the middle for points and match state. */
   banner(text: string, color: number, sub = '') {
     const s = this.s, W = this.W;
